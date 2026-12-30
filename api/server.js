@@ -23,6 +23,11 @@ const RP_NAME = process.env.RP_NAME || 'openGym';
 // code the admin generates. Both default off so a fresh self-hosted instance stays open.
 const ADMIN_UIDS = (process.env.ADMIN_UIDS || '').split(',').map(s => s.trim()).filter(Boolean);
 const INVITE_ONLY = /^(1|true|yes|on)$/i.test(process.env.INVITE_ONLY || '');
+// Optional Tailscale Serve identity auto-auth: when set, fail closed unless Tailscale-User-Login
+// matches this login, and map authenticated requests directly to TAILSCALE_AUTH_UID (or the sole
+// user). Only enable when the web container is bound strictly to loopback behind Tailscale Serve.
+const TAILSCALE_AUTH_USER = (process.env.TAILSCALE_AUTH_USER || '').trim().toLowerCase();
+const TAILSCALE_AUTH_UID = (process.env.TAILSCALE_AUTH_UID || '').trim();
 // 90 days keeps someone who trains a few times a week permanently signed in without a stolen
 // cookie staying good for a year. Overridable because a family instance and one on the open
 // internet don't want the same number. Only affects cookies minted from now on — the expiry is
@@ -181,7 +186,18 @@ function makeSession(user) {
   const exp = Date.now() + SESSION_DAYS * 86400000;
   return sign(user.id + ':' + exp + ':' + sessionVersion(user));
 }
+function tailscaleUser(req) {
+  if (!TAILSCALE_AUTH_USER) return null;
+  const login = String(req.headers['tailscale-user-login'] || '').trim().toLowerCase();
+  if (!login || login !== TAILSCALE_AUTH_USER) return null;
+  const user = TAILSCALE_AUTH_UID
+    ? db.users.find(u => u.id === TAILSCALE_AUTH_UID)
+    : (db.users.length === 1 ? db.users[0] : null);
+  if (!user || user.disabled) return null;
+  return user;
+}
 function readSession(req) {
+  if (TAILSCALE_AUTH_USER) return tailscaleUser(req);
   const cookies = Object.fromEntries((req.headers.cookie || '').split(';').map(c => {
     const i = c.indexOf('='); return i < 0 ? ['', ''] : [c.slice(0, i).trim(), c.slice(i + 1).trim()];
   }));
@@ -585,6 +601,9 @@ startCadence({ users: () => db.users, userNow });
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const key = req.method + ' ' + url.pathname;
+  if (TAILSCALE_AUTH_USER && key !== 'GET /api/health' && !tailscaleUser(req)) {
+    return json(res, 403, { error: 'tailscale identity required' });
+  }
   const handler = routes[key];
   if (!handler) return json(res, 404, { error: 'not found' });
   try { await handler(req, res); }
@@ -592,4 +611,4 @@ http.createServer(async (req, res) => {
     console.error(key, e);
     if (!res.headersSent) json(res, 500, { error: 'server error' });
   }
-}).listen(PORT, () => console.log(`gym-api on :${PORT} (rpID=${RP_ID}, origin=${ORIGIN})`));
+}).listen(PORT, () => console.log(`gym-api on :${PORT} (rpID=${RP_ID}, origin=${ORIGIN}, tailscaleAuth=${TAILSCALE_AUTH_USER ? 'on' : 'off'})`));
